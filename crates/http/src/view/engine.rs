@@ -88,6 +88,9 @@ pub struct Template<'a> {
     pub(super) shared: &'a Map<String, Value>,
     pub(super) request: &'a Map<String, Value>,
     pub(super) data: &'a Map<String, Value>,
+    /// The same data as `data`, for an engine whose values outlive the borrow.
+    #[cfg(feature = "minijinja")]
+    pub(super) shared_data: &'a Arc<Map<String, Value>>,
     pub(super) markup: &'a [(String, Html)],
     #[cfg(feature = "minijinja")]
     pub(super) values: &'a [(String, minijinja::Value)],

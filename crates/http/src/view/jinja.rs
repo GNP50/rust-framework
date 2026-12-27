@@ -1,5 +1,6 @@
 mod attributes;
 mod dates;
+mod lazy;
 mod routes;
 
 use std::fmt;
@@ -268,7 +269,7 @@ impl Engine for MiniJinja {
             old.unwrap_or_default(),
             prepared.shared.clone(),
             Value::from_serialize(layers.request),
-            Value::from_serialize(layers.view),
+            lazy::LazyJson::value(template.shared_data),
             error_context(&layers),
             Value::from(markup),
             Value::from_iter(template.values.iter().cloned()),

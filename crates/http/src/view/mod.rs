@@ -11,6 +11,7 @@ pub mod reload;
 mod routes;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::panic::Location;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -265,6 +266,8 @@ impl View {
             shared: &views.shared,
             request,
             data,
+            #[cfg(feature = "minijinja")]
+            shared_data: data,
             markup: &self.markup,
             #[cfg(feature = "minijinja")]
             values: &self.values,
@@ -314,7 +317,7 @@ impl ViewInternals for View {
 /// The data shared with the request's views. It includes the form errors that the session
 /// flashed, unless the view was given errors of its own.
 fn request_data<'a>(shared: &'a ViewData, session: Option<&Session>) -> Result<Cow<'a, Map<String, Value>>> {
-    let mut request = Cow::Borrowed(shared.values()?);
+    let mut request = Cow::Borrowed(&**shared.values()?);
 
     if !request.contains_key("form_errors")
         && let Some(forms) = session.and_then(|session| session.get::<Value>("errors"))
@@ -369,7 +372,7 @@ pub struct RenderedView {
 /// struct.
 #[derive(Debug, Clone, Default)]
 pub struct ViewData {
-    values: Map<String, Value>,
+    values: Arc<Map<String, Value>>,
     error: Option<Arc<str>>,
 }
 
@@ -388,7 +391,7 @@ impl ViewData {
     pub(crate) fn insert_serialized(&mut self, name: String, value: serde_json::Result<Value>) {
         match value {
             Ok(value) => {
-                self.values.insert(name, value);
+                Arc::make_mut(&mut self.values).insert(name, value);
             }
             Err(error) => {
                 self.error
@@ -415,7 +418,7 @@ impl ViewData {
         self.values.is_empty()
     }
 
-    pub(crate) fn values(&self) -> Result<&Map<String, Value>> {
+    pub(crate) fn values(&self) -> Result<&Arc<Map<String, Value>>> {
         self.error
             .as_ref()
             .map_or_else(|| Ok(&self.values), |error| Err(crate::error::fail(&**error)))
@@ -426,6 +429,12 @@ impl ViewData {
 /// be serialized fails the serialization.
 impl Serialize for ViewData {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if HANDOFF.get() {
+            HANDOFF.set(false);
+            HANDED_OFF.set(Some(self.clone()));
+            return serializer.serialize_unit();
+        }
+
         self.error.as_ref().map_or_else(
             || self.values.serialize(serializer),
             |error| Err(serde::ser::Error::custom(error)),
@@ -442,13 +451,48 @@ pub trait IntoViewData {
     fn into_view_data(self) -> ViewData;
 }
 
+thread_local! {
+    /// Whether the next [`ViewData`] to serialize should hand itself over in [`HANDED_OFF`].
+    static HANDOFF: Cell<bool> = const { Cell::new(false) };
+    static HANDED_OFF: Cell<Option<ViewData>> = const { Cell::new(None) };
+}
+
+/// Returns `data` itself when it is a [`ViewData`], as [`data!`] builds. Serializing it, which every
+/// other type needs, would copy all of its values.
+fn as_view_data<T: Serialize>(data: &T) -> Option<ViewData> {
+    if std::any::type_name::<T>().trim_start_matches('&') != std::any::type_name::<ViewData>() {
+        return None;
+    }
+
+    HANDOFF.set(true);
+    let serialized = serde_json::to_value(data);
+    HANDOFF.set(false);
+    serialized.ok()?;
+
+    // A view whose data failed keeps only the error, as serializing the data would...
+    HANDED_OFF.take().map(|data| match data.error {
+        Some(_) => ViewData {
+            values: Arc::default(),
+            ..data
+        },
+        None => data,
+    })
+}
+
 impl<T: Serialize> IntoViewData for T {
     fn into_view_data(self) -> ViewData {
+        if let Some(data) = as_view_data(&self) {
+            return data;
+        }
+
         match serde_json::to_value(self) {
-            Ok(Value::Object(values)) => ViewData { values, error: None },
+            Ok(Value::Object(values)) => ViewData {
+                values: Arc::new(values),
+                error: None,
+            },
             Ok(Value::Null) => ViewData::new(),
             Ok(other) => ViewData {
-                values: Map::new(),
+                values: Arc::default(),
                 error: Some(format!("a view's data must be a struct or a map, not `{other}`").into()),
             },
             Err(error) => {
@@ -459,7 +503,7 @@ impl<T: Serialize> IntoViewData for T {
                     format!("the view's data can't be serialized: {error}")
                 };
                 ViewData {
-                    values: Map::new(),
+                    values: Arc::default(),
                     error: Some(error.into()),
                 }
             }
@@ -736,5 +780,29 @@ impl From<View> for crate::http::sse::EventData {
 impl crate::http::sse::Render for View {
     fn render(&self) -> Result<String> {
         Ok(View::render(self)?.into_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_data_is_handed_to_the_view_without_a_copy() {
+        let data = data! { users => ["Taylor", "Abigail"] };
+
+        assert!(Arc::ptr_eq(&data.values, &(&data).into_view_data().values));
+        assert_eq!(
+            serde_json::to_value(&data).unwrap(),
+            serde_json::json!({ "users": ["Taylor", "Abigail"] })
+        );
+    }
+
+    #[test]
+    fn view_data_inside_other_data_is_still_serialized() {
+        let outer = data! { user => data! { name => "Taylor" } };
+
+        assert_eq!(outer.get("user").unwrap(), &serde_json::json!({ "name": "Taylor" }));
+        assert_eq!(Some(data! { a => 1 }).into_view_data().get("a").unwrap(), 1);
     }
 }
