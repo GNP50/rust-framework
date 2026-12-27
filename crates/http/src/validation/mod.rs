@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::hash::{BuildHasher, Hash};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use axum::body::Body;
 use axum::extract::FromRequest;
@@ -1604,11 +1604,7 @@ impl Rules {
                     if dotted_child && definition.each_rules.is_none() {
                         return Ok(());
                     }
-                    let schema = if dotted_child {
-                        None
-                    } else {
-                        definition.resolved_schema()
-                    };
+                    let schema = (!dotted_child).then(|| FallbackSchema::new(definition));
 
                     let config = ChildConfig {
                         presentation: &definition.presentation,
@@ -2068,7 +2064,27 @@ struct ChildConfig<'a> {
     item_presentation: &'a Presentation,
     each_rules: Option<&'a [Rule]>,
     nullable_items: bool,
-    fallback_schema: Option<&'a Schema>,
+    fallback_schema: Option<&'a FallbackSchema<'a>>,
+}
+
+/// The schema for a field's undecoded value. Only a value that didn't decode needs it, so it isn't
+/// built until then.
+struct FallbackSchema<'a> {
+    definition: &'a Definition,
+    schema: OnceLock<Option<Schema>>,
+}
+
+impl<'a> FallbackSchema<'a> {
+    const fn new(definition: &'a Definition) -> Self {
+        Self {
+            definition,
+            schema: OnceLock::new(),
+        }
+    }
+
+    fn get(&self) -> Option<&Schema> {
+        self.schema.get_or_init(|| self.definition.resolved_schema()).as_ref()
+    }
 }
 
 impl<'a> ChildConfig<'a> {
@@ -2105,14 +2121,14 @@ fn validate_decoded_children<'a>(
     Box::pin(async move {
         match decoded {
             Decoded::Struct(child_struct) => {
-                let child_rules = (child_struct.rules)();
+                let child_rules = validation.declared_rules(child_struct.rules);
                 let child_obj = raw.and_then(InputValue::as_object).unwrap_or(&EMPTY_OBJECT);
                 return child_rules
                     .validate_decoded_object(Some(decoded), child_obj, walk, ctx, validation)
                     .await;
             }
             Decoded::Raw(raw_val) => {
-                let Some(schema) = config.fallback_schema else {
+                let Some(schema) = config.fallback_schema.and_then(FallbackSchema::get) else {
                     return Ok(());
                 };
                 let owner = Owner { decoded: None, ..owner };
@@ -2767,6 +2783,8 @@ fn matches_segment(pattern: &str, segment: &str) -> bool {
     true
 }
 
+type DeclareRules = fn() -> Rules;
+
 #[derive(Default)]
 pub(crate) struct Validation {
     pub(crate) errors: InvalidInput,
@@ -2779,6 +2797,8 @@ pub(crate) struct Validation {
     needed_prefixes: HashSet<String>,
     ancestor_failed: bool,
     oversized: Vec<String>,
+    /// The rules of each nested type, so a list builds its items' rules once.
+    declared: Vec<(DeclareRules, Arc<Rules>)>,
 }
 
 impl Validation {
@@ -2800,6 +2820,20 @@ impl Validation {
             }
         }
         validation
+    }
+
+    fn declared_rules(&mut self, declare: DeclareRules) -> Arc<Rules> {
+        if let Some((_, rules)) = self
+            .declared
+            .iter()
+            .find(|(known, _)| std::ptr::fn_addr_eq(*known, declare))
+        {
+            return Arc::clone(rules);
+        }
+        let rules = Arc::new(declare());
+        self.declared.push((declare, Arc::clone(&rules)));
+
+        rules
     }
 
     fn failed(&self, path: &str) -> bool {
@@ -3243,6 +3277,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_nested_types_rules_are_built_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static BUILT: AtomicUsize = AtomicUsize::new(0);
+        fn declare() -> Rules {
+            BUILT.fetch_add(1, Ordering::Relaxed);
+            Rules::new()
+        }
+
+        let mut validation = Validation::default();
+        for _ in 0..3 {
+            validation.declared_rules(declare);
+        }
+
+        assert_eq!(BUILT.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn validate_only_matches_comma_and_segment_wildcards_without_regex() {
