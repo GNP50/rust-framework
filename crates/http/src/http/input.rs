@@ -900,10 +900,7 @@ fn skip_json_value(bytes: &[u8], pos: &mut usize) -> Result<(), &'static str> {
 /// exact number text and enforcing [`MAX_JSON_DEPTH`] and an optional cumulative key-byte budget.
 /// Returns the parsed value along with the cumulative key bytes counted across all keys and array
 /// indexes (each counted with its parent prefix).
-pub(crate) fn from_raw_json(
-    raw: &serde_json::value::RawValue,
-    max_key_bytes: Option<usize>,
-) -> Result<(InputValue, usize), Error> {
+pub(crate) fn from_raw_json(json: &str, max_key_bytes: Option<usize>) -> Result<(InputValue, usize), Error> {
     enum ParseError {
         TooLarge(usize),
         Invalid(serde_json::Error),
@@ -1127,7 +1124,7 @@ pub(crate) fn from_raw_json(
     }
 
     let mut cursor = Cursor {
-        src: raw.get(),
+        src: json,
         pos: 0,
         depth: 0,
         prefix: 0,
@@ -2072,7 +2069,7 @@ mod tests {
             "nested": [true, false, null, -0, 1e400]
         }"#;
         let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
-        let (parsed, _) = from_raw_json(raw, None).unwrap();
+        let (parsed, _) = from_raw_json(raw.get(), None).unwrap();
         assert_eq!(parsed.get("plain").and_then(InputValue::as_str), Some("hello"));
         assert_eq!(parsed.get("escaped").and_then(InputValue::as_str), Some("line1\n$ok"));
         assert_eq!(
@@ -2095,11 +2092,11 @@ mod tests {
 
         let ok_depth = format!("{}{}", "[".repeat(MAX_JSON_DEPTH), "]".repeat(MAX_JSON_DEPTH));
         let ok_raw: &serde_json::value::RawValue = serde_json::from_str(&ok_depth).unwrap();
-        assert!(from_raw_json(ok_raw, None).is_ok());
+        assert!(from_raw_json(ok_raw.get(), None).is_ok());
 
         let too_deep = format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 1), "]".repeat(MAX_JSON_DEPTH + 1));
         let too_deep_raw: &serde_json::value::RawValue = serde_json::from_str(&too_deep).unwrap();
-        let err = from_raw_json(too_deep_raw, Some(1024 * 1024)).unwrap_err();
+        let err = from_raw_json(too_deep_raw.get(), Some(1024 * 1024)).unwrap_err();
         assert_eq!(err.status(), http::StatusCode::BAD_REQUEST);
     }
 
@@ -2111,10 +2108,10 @@ mod tests {
         // Container overhead: 2 non-empty objects (2 * 512) + 2 non-empty arrays (2 * 128) = 1280.
         let expected = 76 + 2 * JSON_OBJECT_OVERHEAD_BYTES + 2 * JSON_ARRAY_OVERHEAD_BYTES;
         let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
-        let (_, key_bytes) = from_raw_json(raw, Some(expected)).unwrap();
+        let (_, key_bytes) = from_raw_json(raw.get(), Some(expected)).unwrap();
         assert_eq!(key_bytes, expected);
 
-        let err = from_raw_json(raw, Some(expected - 1)).unwrap_err();
+        let err = from_raw_json(raw.get(), Some(expected - 1)).unwrap_err();
         assert_eq!(err.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 
@@ -2132,7 +2129,7 @@ mod tests {
 
         for json in samples {
             let raw: &serde_json::value::RawValue = serde_json::from_str(json).unwrap();
-            let (_, parsed_bytes) = from_raw_json(raw, None).unwrap();
+            let (_, parsed_bytes) = from_raw_json(raw.get(), None).unwrap();
             let validated_bytes = validate_raw_json(raw, Some(parsed_bytes)).unwrap();
             assert_eq!(validated_bytes, parsed_bytes, "mismatch for {json}");
             if parsed_bytes > 0 {

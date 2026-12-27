@@ -994,7 +994,7 @@ fn raw_json_body(bytes: &[u8]) -> Result<&serde_json::value::RawValue> {
 }
 
 fn parse_json_body(bytes: &[u8], max_key_bytes: Option<usize>) -> Result<InputValue> {
-    let (value, _) = input::from_raw_json(raw_json_body(bytes)?, max_key_bytes)?;
+    let (value, _) = input::from_raw_json(raw_json_body(bytes)?.get(), max_key_bytes)?;
     Ok(value)
 }
 
@@ -1020,7 +1020,12 @@ fn materialize_body(bytes: &[u8], kind: BodyKind, transforms: Option<&Transforms
     let mut object = if kind == BodyKind::Form {
         input::parse_form_body(bytes)
     } else {
-        let Some(object) = parse_json_body(bytes, None).ok().and_then(InputValue::into_object) else {
+        // `load_input` already checked the JSON, so only build its values here...
+        let Some(object) = std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|json| input::from_raw_json(json, None).ok())
+            .and_then(|(value, _)| value.into_object())
+        else {
             return InputObject::new();
         };
         object
